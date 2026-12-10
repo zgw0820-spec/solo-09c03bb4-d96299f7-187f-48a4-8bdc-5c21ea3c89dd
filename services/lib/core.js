@@ -94,7 +94,17 @@ class DurableLog {
   }
 
   append(record) {
-    const line = JSON.stringify(record) + '\n';
+    return this.appendBatch([record]).then((recs) => recs[0]);
+  }
+
+  /**
+   * Append many records as a single framed write + one fsync. Bulk migration
+   * ingest uses this so a 25k-event backfill does not pay 25k fsyncs. Records
+   * become visible in `lines` only after the flush is durable.
+   */
+  appendBatch(records) {
+    if (!records || records.length === 0) return Promise.resolve([]);
+    const line = records.map((r) => JSON.stringify(r)).join('\n') + '\n';
     const buf = Buffer.from(line, 'utf8');
     const job = this._chain.then(
       () =>
@@ -103,13 +113,13 @@ class DurableLog {
             if (err) return reject(err);
             fs.fsync(this._fd, (ferr) => {
               if (ferr) return reject(ferr);
-              this.lines.push(record);
-              resolve(record);
+              for (const r of records) this.lines.push(r);
+              resolve(records);
             });
           });
         })
     );
-    // Keep the chain alive even if a record fails.
+    // Keep the chain alive even if a batch fails.
     this._chain = job.catch(() => {});
     return job;
   }
@@ -143,33 +153,106 @@ class DurableLog {
  * replay, so "state == version-ordered replay" is a structural guarantee.
  */
 function createBucketState() {
-  return { objects: {}, refs: {}, sizes: {}, events: [], idem: {} };
+  return {
+    objects: {},
+    refs: {},
+    // digest -> block byte size. An entry exists ONLY while the digest has at
+    // least one live reference in this bucket: releasing the last reference
+    // recycles the block and drops the size, so a later rewrite may report a
+    // new byte length for the same digest.
+    sizes: {},
+    events: [],
+    idem: {},
+    // Fast duplicate-version index maintained by applyEvent (not serialized;
+    // state is always rebuilt by replaying the durable log).
+    versionIndex: new Set(),
+  };
+}
+
+function normalizeBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) throw new Error('BAD_BYTES');
+  return n;
+}
+
+/**
+ * Write-path guard for content-addressed blocks inside ONE bucket.
+ *
+ * A digest that is currently in use (refcount > 0) must always report the same
+ * block byte length: a conflicting length is rejected with 409 BEFORE a
+ * version is allocated or a queue notification is published. Once the last
+ * reference is released the block is recycled (its size forgotten), and a
+ * later rewrite of the same digest is measured with the new value.
+ */
+function checkBlockBytes(state, digest, bytes) {
+  const n = normalizeBytes(bytes);
+  const inUse = (state.refs[digest] || 0) > 0;
+  const known = state.sizes[digest];
+  if (inUse && known !== undefined && Number(known) !== n) {
+    const err = httpError(409, 'BLOCK_BYTES_CONFLICT',
+      `block digest ${digest} is in use with ${known} bytes; cannot rewrite it with ${n} bytes ` +
+      '(wait until all references are released or use the same byte length)');
+    err.details = { digest, expected_bytes: known, actual_bytes: n, refs: state.refs[digest] || 0 };
+    throw err;
+  }
+  return n;
 }
 
 function blockSizeOf(state, digest, bytes) {
   if (bytes === undefined || bytes === null) return state.sizes[digest] || 0;
-  const n = Number(bytes);
-  if (!Number.isFinite(n) || n < 0) throw new Error('BAD_BYTES');
+  const n = normalizeBytes(bytes);
   if (state.sizes[digest] !== undefined && state.sizes[digest] !== n) {
-    // Same content digest must imply the same block length. We keep the
-    // first committed value but flag the conflict to the caller.
-    return state.sizes[digest];
+    // Replay of a committed history must never hit this: the live write path
+    // rejects conflicting in-use lengths before allocating a version.
+    throw httpError(409, 'BLOCK_BYTES_CONFLICT',
+      `replay byte split for digest ${digest}: stored ${state.sizes[digest]} vs event ${n}`);
   }
   state.sizes[digest] = n;
   return n;
 }
 
+/** Release one same-bucket reference; recycle the block size at zero. */
+function releaseBlockRef(state, digest) {
+  const next = Math.max(0, (state.refs[digest] || 0) - 1);
+  if (next === 0) {
+    delete state.refs[digest];
+    delete state.sizes[digest];
+  } else {
+    state.refs[digest] = next;
+  }
+}
+
 /**
  * Apply one effective event to materialized state.
  * Event: { version, bucket, request_id, op:'put'|'delete', path, digest, bytes }
+ *
+ * Events are fed in ascending version order on every path (live allocation is
+ * monotonic; ingest/replay sort first), so the common case is an amortized
+ * O(1) ordered append. A binary-search splice keeps arbitrary-order replay
+ * correct without the old per-event full sort (which made 25k-event buckets
+ * O(n^2) and timed out cutover/reconcile).
  */
 function applyEvent(state, ev) {
   if (!ev || !Number.isInteger(ev.version)) throw new Error('BAD_EVENT_VERSION');
-  if (state.events.some((e) => e.version === ev.version)) {
+  if (!state.versionIndex) state.versionIndex = new Set();
+  if (state.versionIndex.has(ev.version)) {
     throw new Error(`DUPLICATE_VERSION ${ev.version}`);
   }
-  state.events.push(ev);
-  state.events.sort((a, b) => a.version - b.version);
+  state.versionIndex.add(ev.version);
+
+  const evs = state.events;
+  if (evs.length === 0 || evs[evs.length - 1].version < ev.version) {
+    evs.push(ev);
+  } else {
+    let lo = 0;
+    let hi = evs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (evs[mid].version < ev.version) lo = mid + 1;
+      else hi = mid;
+    }
+    evs.splice(lo, 0, ev);
+  }
 
   if (ev.op === 'put') {
     if (!ev.path || !ev.digest) throw new Error('BAD_PUT');
@@ -177,9 +260,9 @@ function applyEvent(state, ev) {
     const existing = state.objects[ev.path];
     if (existing) {
       // Overwrite: release the old block reference first (covers the
-      // concurrent-overwrite shared-block accounting hazard).
-      state.refs[existing.digest] = Math.max(0, (state.refs[existing.digest] || 0) - 1);
-      if (state.refs[existing.digest] === 0) delete state.refs[existing.digest];
+      // concurrent-overwrite shared-block accounting hazard). If the old
+      // block reaches zero refs its size is recycled.
+      releaseBlockRef(state, existing.digest);
     }
     state.objects[ev.path] = {
       path: ev.path,
@@ -197,8 +280,7 @@ function applyEvent(state, ev) {
       throw new Error('OBJECT_NOT_FOUND');
     }
     delete state.objects[ev.path];
-    state.refs[existing.digest] = Math.max(0, (state.refs[existing.digest] || 0) - 1);
-    if (state.refs[existing.digest] === 0) delete state.refs[existing.digest];
+    releaseBlockRef(state, existing.digest);
   } else {
     throw new Error(`BAD_OP ${ev.op}`);
   }
@@ -370,6 +452,7 @@ module.exports = {
   stateFingerprint,
   DurableLog,
   createBucketState,
+  checkBlockBytes,
   applyEvent,
   replayEvents,
   bucketStats,

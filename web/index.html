@@ -140,7 +140,7 @@
     </section>
 
     <section class="panel">
-      <div class="hd"><h2>写入 / 删除试探</h2><span class="muted" style="font-size:12px">带请求号；同号重试返回原版号且不改状态</span></div>
+      <div class="hd"><h2>写入 / 删除试探</h2><span class="muted" style="font-size:12px">带请求号；同号重试返回原版号且不改状态；同桶在用块摘要的字节数必须一致，冲突返回 409（不发号、不推队列），引用归零回收后可按新字节重写</span></div>
       <div class="bd">
         <form class="write-form" onsubmit="return doWrite(event)">
           <label class="f">桶

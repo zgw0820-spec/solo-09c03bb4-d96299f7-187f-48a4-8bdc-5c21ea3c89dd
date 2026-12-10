@@ -136,7 +136,7 @@ async function resolveRoutingForWrite(bucket) {
         const cur = await getRouting(bucket);
         return cur.state === 'cutting' ? null : cur;
       },
-      { intervalMs: 25, timeoutMs: 20000, label: `cutover barrier ${bucket}` }
+      { intervalMs: 25, timeoutMs: 60000, label: `cutover barrier ${bucket}` }
     );
   }
   return rt;
@@ -179,37 +179,74 @@ async function handleWrite(req, res, bucket, body, method) {
     return sendJson(res, 503, { ok: false, code: 'ROUTING_BUSY', message: err.message });
   }
 
-  const base = targetForRouting(rt);
-  const where = base === NEW_URL ? 'new-db' : 'old-db';
-  try {
-    const r = await httpJson(`${base}/internal/buckets/${enc(bucket)}/apply`, {
-      method: 'POST',
-      body: {
-        request_id: norm.requestId, op: norm.op, path: norm.path,
-        ...(norm.op === 'put' ? { digest: norm.digest, bytes: norm.bytes } : {}),
-      },
-      timeoutMs: 20000,
-    });
+  // Dispatch with a transparent re-route retry: a write that reached old-db
+  // just as cutover raised the routing fence is rejected with BUCKET_MOVED
+  // (old-db allocates nothing and stores no idempotency for it); we then wait
+  // for the barrier decision and resend the SAME request id to the current
+  // target (new-db), so the in-flight confirmed write is not lost and never
+  // leaves a residue on the original DB.
+  let lastUpstream = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) {
+      try {
+        rt = await resolveRoutingForWrite(bucket);
+      } catch (err) {
+        countWrite(bucket, 'error');
+        return sendJson(res, 503, { ok: false, code: 'ROUTING_BUSY', message: err.message, request_id: norm.requestId });
+      }
+    }
+    const base = targetForRouting(rt);
+    const where = base === NEW_URL ? 'new-db' : 'old-db';
+    let r;
+    try {
+      r = await httpJson(`${base}/internal/buckets/${enc(bucket)}/apply`, {
+        method: 'POST',
+        body: {
+          request_id: norm.requestId, op: norm.op, path: norm.path,
+          ...(norm.op === 'put' ? { digest: norm.digest, bytes: norm.bytes } : {}),
+        },
+        timeoutMs: 30000,
+      });
+    } catch (err) {
+      countWrite(bucket, 'error');
+      log.error('write upstream error', { bucket, req: norm.requestId, attempt, err: err.message });
+      return sendJson(res, 502, {
+        ok: false, code: 'UPSTREAM_UNAVAILABLE', message: err.message,
+        request_id: norm.requestId, gateway: GW_ID, location: rt.location, served_by: where,
+      });
+    }
     const j = r.json || {};
+    lastUpstream = { r, j, rt, where };
+
+    if (r.status === 409 && j.code === 'BUCKET_MOVED') {
+      log.info('write fenced by routing; re-routing same request', {
+        bucket, req: norm.requestId, attempt, fence: j.routing || null,
+      });
+      await sleep(50 * (attempt + 1));
+      continue;
+    }
+
     if (r.status === 200 && j.ok) {
       countWrite(bucket, j.replayed ? 'dedup' : 'applied');
       return sendJson(res, 200, { ...j, gateway: GW_ID, location: rt.location, served_by: where });
     }
-    if (r.status === 409 && (j.code === 'OBJECT_NOT_FOUND' || j.status === 'rejected')) {
+    if (r.status === 409 && (j.code === 'OBJECT_NOT_FOUND' || j.code === 'BLOCK_BYTES_CONFLICT' || j.status === 'rejected')) {
       countWrite(bucket, 'rejected');
       return sendJson(res, 409, { ...j, gateway: GW_ID, location: rt.location, served_by: where });
     }
     countWrite(bucket, 'error');
     log.error('upstream apply unexpected', { bucket, status: r.status, j });
     return sendJson(res, 502, { ok: false, code: j.code || 'APPLY_FAILED', message: j.message || 'apply failed', gateway: GW_ID });
-  } catch (err) {
-    countWrite(bucket, 'error');
-    log.error('write upstream error', { bucket, req: norm.requestId, err: err.message });
-    return sendJson(res, 502, {
-      ok: false, code: 'UPSTREAM_UNAVAILABLE', message: err.message,
-      request_id: norm.requestId, gateway: GW_ID, location: rt.location,
-    });
   }
+
+  const { r, j, rt: finalRt, where } = lastUpstream || {};
+  countWrite(bucket, 'error');
+  log.error('write kept hitting routing fence after retries', { bucket, req: norm.requestId, status: r?.status, code: j?.code });
+  return sendJson(res, 502, {
+    ok: false, code: 'ROUTING_SWITCHING',
+    message: 'bucket routing was switching; please retry with the same request_id',
+    request_id: norm.requestId, gateway: GW_ID, location: finalRt?.location, served_by: where,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -229,16 +266,42 @@ async function fetchAllIdem(bucket) {
 }
 
 async function progress(bucket, patch) {
-  await oldCall(`/internal/routing/${enc(bucket)}`, {
+  const r = await oldCall(`/internal/routing/${enc(bucket)}`, {
     method: 'POST', body: { action: 'progress', migration: patch },
-  }).catch(() => {});
+  }).catch(() => null);
+  return r && r.ok ? r.json : null;
+}
+
+/**
+ * Fetch EVERY event of a bucket via cursor pagination. A single
+ * `?after=0&limit=20000` fetch silently truncated buckets above the cap, which
+ * made cutover miss the tail writes beyond 20k versions.
+ */
+async function fetchAllEvents(base, bucket, { pageLimit = 2000, timeoutMs = 30000 } = {}) {
+  const all = [];
+  let after = 0;
+  for (;;) {
+    const r = await httpJson(
+      `${base}/internal/buckets/${enc(bucket)}/events?after=${after}&limit=${pageLimit}`,
+      { timeoutMs }
+    );
+    if (!r.ok || !r.json) throw httpError(502, 'EVENTS_FETCH_FAILED', `events ${bucket} -> ${r.status}`);
+    const evs = r.json.events || [];
+    for (const ev of evs) all.push(ev);
+    if (evs.length < pageLimit) break;
+    after = evs[evs.length - 1].version;
+  }
+  return all;
 }
 
 async function putRouting(bucket, patch) {
   const r = await oldCall(`/internal/routing/${enc(bucket)}`, {
     method: 'POST', body: { action: 'put', patch },
   });
-  return r.json;
+  // old-db answers { ok:true, routing:<record> }; return the record itself so
+  // callers can read/update migration fields (the cutover finalization must not
+  // replace the done migration with a bare {old_purged} skeleton).
+  return r.json?.routing || r.json;
 }
 
 async function failMigration(bucket, runId, err) {
@@ -281,7 +344,7 @@ async function runBackfill(bucket, runId, fault) {
         const idem = idemSent ? [] : await fetchAllIdem(bucket);
         idemSent = true;
         const ing = await newCall(`/internal/shards/${enc(bucket)}/ingest`, {
-          method: 'POST', body: { events, idem }, timeoutMs: 30000,
+          method: 'POST', body: { events, idem }, timeoutMs: 60000,
         });
         if (!ing.ok) throw httpError(502, 'INGEST_FAILED', `new-db ingest ${ing.status}`);
         cursor = events[events.length - 1].version;
@@ -289,10 +352,15 @@ async function runBackfill(bucket, runId, fault) {
         const pct = total > 0 ? Math.min(0.999, copied / Math.max(total, copied)) : 0;
         // Do not send `phase` here: start set 'backfill' and the cutover CAS
         // may have moved phase to 'cutting'; only the idle branch sets 'ready'.
-        await progress(bucket, {
+        const pr = await progress(bucket, {
+          run_id: runId,
           copied, total, copied_version: cursor,
           progress: Number(pct.toFixed(4)), caught_up: false, updated_at: nowIso(),
         });
+        if (pr && pr.applied === false) {
+          log.info('backfill progress rejected as stale; loop exits', { bucket, reason: pr.reason, state: pr.state });
+          return;
+        }
 
         // Deterministic mid-backfill fault for the failure/recovery scenario.
         if (fault === 'backfill-half' && !faultFired && copied >= 6) {
@@ -302,10 +370,15 @@ async function runBackfill(bucket, runId, fault) {
       } else {
         const pct = 1;
         if (!rt.migration?.caught_up) {
-          await progress(bucket, {
+          const pr = await progress(bucket, {
+            run_id: runId,
             phase: 'ready', copied, total, copied_version: cursor,
             progress: pct, caught_up: true, updated_at: nowIso(),
           });
+          if (pr && pr.applied === false) {
+            log.info('backfill ready progress rejected as stale; loop exits', { bucket, reason: pr.reason, state: pr.state });
+            return;
+          }
         }
         await sleep(90);
       }
@@ -386,7 +459,7 @@ async function cutover(bucket) {
     rt = await waitFor(async () => {
       const cur = await getRouting(bucket);
       return cur.state === 'cutting' ? null : cur;
-    }, { intervalMs: 30, timeoutMs: 30000, label: `cutover ${bucket}` });
+    }, { intervalMs: 30, timeoutMs: 90000, label: `cutover ${bucket}` });
     if (rt.state === 'serving-new') return { ok: true, already: true, routing: rt };
     throw httpError(409, 'CUTOVER_ABORTED', `cutover ended in state ${rt.state}`);
   }
@@ -399,39 +472,57 @@ async function cutover(bucket) {
       method: 'POST',
       body: { action: 'cas', expect: ['migrating'], patch: { state: 'cutting', location: 'old', migration: cutMigration } },
     });
-    cut = r.json;
-  } catch (err) {
-    if (err.status === 409) {
-      const cur = await getRouting(bucket);
-      if (cur.state === 'cutting') {
+    if (r.status === 409) {
+      // Another gateway/request won the CAS (or the route moved). Wait for the
+      // peer cutter's terminal state and adopt its result instead of failing.
+      const cur = r.json?.current || await getRouting(bucket).catch(() => null);
+      if (cur && cur.state === 'cutting') {
         const done = await waitFor(async () => {
           const c = await getRouting(bucket);
           return c.state === 'cutting' ? null : c;
-        }, { intervalMs: 30, timeoutMs: 30000, label: `peer cutover ${bucket}` });
+        }, { intervalMs: 30, timeoutMs: 90000, label: `peer cutover ${bucket}` });
+        if (done.state === 'serving-new') return { ok: true, peer: true, routing: done };
+        throw httpError(409, 'CUTOVER_ABORTED', `peer cutover ended in state ${done.state}`);
+      }
+      throw httpError(409, 'ROUTING_CONFLICT', `cannot cut over from ${cur ? cur.state : 'unknown'}`);
+    }
+    cut = r.json;
+  } catch (err) {
+    if (err.status === 409) {
+      const cur = err.current || await getRouting(bucket).catch(() => null);
+      if (cur && cur.state === 'cutting') {
+        const done = await waitFor(async () => {
+          const c = await getRouting(bucket);
+          return c.state === 'cutting' ? null : c;
+        }, { intervalMs: 30, timeoutMs: 90000, label: `peer cutover ${bucket}` });
         return { ok: true, peer: true, routing: done };
       }
-      throw httpError(409, 'ROUTING_CONFLICT', `cannot cut over from ${cur.state}`);
+      throw err;
     }
     throw err;
   }
 
   try {
-    // 1) Drain in-flight old-db writes for this bucket.
+    // 1) Drain in-flight old-db writes for this bucket. The routing fence set
+    //    by the CAS above already rejects any write that reaches old-db after
+    //    this point; the drain only waits for writes that passed the fence
+    //    earlier and are still committing.
     await waitFor(async () => {
       const r = await oldCall(`/internal/buckets/${enc(bucket)}/inflight`);
       return (r.json.inflight || 0) === 0;
-    }, { intervalMs: 10, timeoutMs: 8000, label: `inflight drain ${bucket}` });
+    }, { intervalMs: 10, timeoutMs: 30000, label: `inflight drain ${bucket}` });
 
-    // 2) Final full catch-up: ship the complete ordered history + idempotency
-    //    records to the shard DB (ingest is version-idempotent).
-    const [evRes, idemRes] = await Promise.all([
-      oldCall(`/internal/buckets/${enc(bucket)}/events?after=0&limit=20000`),
-      oldCall(`/internal/buckets/${enc(bucket)}/idem`).catch(() => null),
+    // 2) Final full catch-up: page the COMPLETE ordered history (a single
+    //    20k-limited fetch used to truncate buckets above 20k changes and miss
+    //    the tail) plus all idempotency records to the shard DB. Ingest is
+    //    version-idempotent and batch-durable.
+    const [events, idemRes] = await Promise.all([
+      fetchAllEvents(OLD_URL, bucket, { pageLimit: 2000, timeoutMs: 60000 }),
+      oldCall(`/internal/buckets/${enc(bucket)}/idem`, { timeoutMs: 60000 }).catch(() => null),
     ]);
-    const events = evRes.json.events || [];
     const idem = idemRes && idemRes.json ? Object.values(idemRes.json.idem || {}) : [];
     const ing = await newCall(`/internal/shards/${enc(bucket)}/ingest`, {
-      method: 'POST', body: { events, idem }, timeoutMs: 30000,
+      method: 'POST', body: { events, idem }, timeoutMs: 120000,
     });
     if (!ing.ok) throw httpError(502, 'FINAL_INGEST_FAILED', `final ingest ${ing.status}`);
 
@@ -536,8 +627,20 @@ function diffStates(expected, actual) {
 }
 
 async function fetchMqBucketVersions(bucket) {
-  const r = await mqCall(`/messages?bucket=${enc(bucket)}&limit=20000`).catch((e) => ({ json: { messages: [], error: e.message } }));
-  const messages = r.json?.messages || [];
+  // Paginate with the version cursor: the MQ page cap is large but a hot
+  // bucket can hold 25k+ messages; a single truncated page used to produce
+  // false `mq_missing` diffs above 10k/20k messages.
+  const messages = [];
+  let after = 0;
+  const pageLimit = 5000;
+  for (;;) {
+    const r = await mqCall(`/messages?bucket=${enc(bucket)}&after=${after}&limit=${pageLimit}`)
+      .catch((e) => ({ json: { messages: [], error: e.message } }));
+    const page = r.json?.messages || [];
+    for (const m of page) messages.push(m);
+    if (page.length < pageLimit) break;
+    after = page[page.length - 1].version;
+  }
   return { messages, versions: messages.map((m) => m.version).sort((a, b) => a - b) };
 }
 
@@ -548,16 +651,46 @@ async function fetchMqBucketVersions(bucket) {
  * MQ comparison polls for convergence for a short window before declaring a
  * real difference.
  */
-async function reconcileBucket(bucket, { mqWaitMs = 3000 } = {}) {
-  const rt = await getRouting(bucket);
+async function reconcileBucket(bucket, { mqWaitMs = 5000 } = {}) {
+  // Routing read is the one reconcile step that can still reject on a
+  // transient upstream hiccup; retry briefly so a load-induced blip does not
+  // surface as a spurious reconcile_error in the global report.
+  let rt;
+  let routingErr;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try { rt = await getRouting(bucket); routingErr = null; break; }
+    catch (e) { routingErr = e; await sleep(120 * (attempt + 1)); }
+  }
+  if (routingErr) throw routingErr;
   const onNew = rt.location === 'new' && rt.state === 'serving-new';
   const base = onNew ? NEW_URL : OLD_URL;
 
-  const stRes = await httpJson(`${base}/internal/buckets/${enc(bucket)}/state`);
+  const stRes = await httpJson(`${base}/internal/buckets/${enc(bucket)}/state`, { timeoutMs: 60000 })
+    .catch((e) => ({ status: 0, ok: false, json: { code: 'STATE_UNREACHABLE', message: e.message } }));
   const actual = stRes.json || {};
+  const targetPresent = !!(stRes.ok && actual.present !== false);
+
+  const differences = [];
+  // A bucket routed to a database that no longer holds it (shard reset /
+  // missing store / lost volume) must be reported as a hard difference —
+  // replaying an empty snapshot against an empty view previously returned a
+  // false `diffCount: 0`.
+  if (!targetPresent) {
+    differences.push({
+      kind: 'bucket_target_missing',
+      bucket,
+      location: rt.location,
+      state: rt.state,
+      target: onNew ? 'new-db' : 'old-db',
+      status: stRes.status || 0,
+      code: actual.code || 'BUCKET_ABSENT',
+      message: actual.message || 'routed target has no bucket state',
+    });
+  }
+
   const events = actual.events || [];
   const expected = replayEvents(events);
-  const differences = diffStates(expected, actual);
+  differences.push(...diffStates(expected, actual));
 
   const eventVersions = events.map((e) => e.version).sort((a, b) => a - b);
   const eventSet = new Set(eventVersions);
@@ -614,6 +747,7 @@ async function reconcileBucket(bucket, { mqWaitMs = 3000 } = {}) {
     diffCount: differences.length,
     differences,
     checks: {
+      target_present: targetPresent,
       events: events.length,
       objects_expected: Object.keys(expected.objects).length,
       objects_actual: actual.object_count || 0,
@@ -649,16 +783,22 @@ async function globalReconcile({ attempts = 4 } = {}) {
 }
 
 async function globalReconcileOnce() {
-  const [oldAll, newAll, meta, mqDedup] = await Promise.all([
-    oldCall('/internal/all-events'),
-    newCall('/internal/all-events'),
+  const [oldAll, newAll, meta, mqDedup, routingRes] = await Promise.all([
+    oldCall('/internal/all-events', { timeoutMs: 60000 }),
+    newCall('/internal/all-events', { timeoutMs: 60000 }),
     oldCall('/internal/meta'),
     mqCall('/dedup'),
+    oldCall('/internal/routing').catch(() => null),
   ]);
   const oldBuckets = oldAll.json?.buckets || {};
   const newBuckets = newAll.json?.buckets || {};
+  // The routing registry is the authoritative list of buckets that MUST exist
+  // somewhere: a bucket routed to `serving-new` whose shard store was lost is
+  // absent from both event aggregations after old-purge and would otherwise be
+  // silently skipped by a union-of-event-keys scan.
+  const routingMap = routingRes && routingRes.json ? (routingRes.json.routing || {}) : {};
   const perBucket = {};
-  const seen = new Map(); // version -> [{db,bucket,ev}]
+  const seen = new Map(); // version -> [{db,bucket,ev,key}]
   const crossDup = [];
   const replicatedCopies = [];
 
@@ -681,6 +821,21 @@ async function globalReconcileOnce() {
   collect('new-db', newBuckets);
 
   for (const [v, copies] of seen) {
+    const bucketsForVersion = new Set(copies.map((c) => c.bucket));
+    if (bucketsForVersion.size > 1) {
+      // One globally-unique version may belong to exactly one bucket. Same
+      // version observed under DIFFERENT buckets — inside one DB (e.g. the
+      // request-id key collision that reused a version across buckets) or
+      // across DBs — is a hard collision and must produce a diff.
+      crossDup.push({
+        version: v,
+        kind: 'cross_bucket_version_collision',
+        buckets: [...bucketsForVersion],
+        copies: copies.map((c) => ({ db: c.db, bucket: c.bucket, request_id: c.ev.request_id, path: c.ev.path })),
+      });
+      continue;
+    }
+    const onlyBucket = copies[0].bucket;
     const inOld = copies.filter((c) => c.db === 'old-db');
     const inNew = copies.filter((c) => c.db === 'new-db');
     if (inOld.length && inNew.length) {
@@ -689,10 +844,16 @@ async function globalReconcileOnce() {
       const sameBucket = inOld.every((o) => inNew.some((n) => n.bucket === o.bucket && n.key === o.key));
       const identical = copies.every((c) => c.key === copies[0].key);
       if (sameBucket && identical) {
-        replicatedCopies.push({ version: v, bucket: inOld[0].bucket });
+        replicatedCopies.push({ version: v, bucket: onlyBucket });
       } else {
-        crossDup.push({ version: v, copies: copies.map((c) => ({ db: c.db, bucket: c.bucket, path: c.ev.path })) });
+        crossDup.push({ version: v, kind: 'replication_content_mismatch', bucket: onlyBucket,
+          copies: copies.map((c) => ({ db: c.db, bucket: c.bucket, path: c.ev.path })) });
       }
+    } else if (copies.length > 1) {
+      crossDup.push({
+        version: v, kind: 'duplicate_version_in_store', bucket: onlyBucket,
+        copies: copies.map((c) => ({ db: c.db, bucket: c.bucket, path: c.ev.path })),
+      });
     }
   }
   const sorted = [...seen.keys()].sort((a, b) => a - b);
@@ -706,8 +867,24 @@ async function globalReconcileOnce() {
   const mqUnique = mqDedup.json?.uniqueVersions || 0;
   const mqMax = mqDedup.json?.maxVersion || 0;
 
+  const allBuckets = new Set([
+    ...Object.keys(routingMap),
+    ...Object.keys(oldBuckets),
+    ...Object.keys(newBuckets),
+  ]);
+
+  // Buckets the routing registry expects on a specific database but whose
+  // event state is absent there (missing shard / purged-without-replacement).
+  const missingRoutedBuckets = [];
+  for (const [b, rt] of Object.entries(routingMap)) {
+    const onNew = rt.location === 'new' && rt.state === 'serving-new';
+    const present = onNew ? !!newBuckets[b] : !!oldBuckets[b];
+    if (!present) {
+      missingRoutedBuckets.push({ bucket: b, location: rt.location, state: rt.state, expected: onNew ? 'new-db' : 'old-db' });
+    }
+  }
+
   const bucketReports = [];
-  const allBuckets = new Set([...Object.keys(oldBuckets), ...Object.keys(newBuckets)]);
   for (const b of allBuckets) {
     try { bucketReports.push(await reconcileBucket(b)); }
     catch (e) { bucketReports.push({ bucket: b, ok: false, diffCount: 1, differences: [{ kind: 'reconcile_error', message: e.message }] }); }
@@ -725,6 +902,8 @@ async function globalReconcileOnce() {
     minVersion: sorted[0] || 0,
     maxVersion: observedMax,
     crossDbDuplicates: crossDup,
+    versionCollisions: crossDup,
+    missingRoutedBuckets,
     replicatedCopies: replicatedCopies.length,
     versionGaps: gaps.slice(0, 100),
     gapCount: gaps.length,
@@ -934,7 +1113,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/reconcile' && req.method === 'GET') {
-      return sendJson(res, 200, await globalReconcile());
+      const parsedAttempts = Number(url.searchParams.get('attempts') || 4);
+      const attempts = Number.isFinite(parsedAttempts) && parsedAttempts > 0
+        ? Math.min(Math.floor(parsedAttempts), 12) : 4;
+      return sendJson(res, 200, await globalReconcile({ attempts }));
     }
 
     if (p === '/api/mq/messages' && req.method === 'GET') {

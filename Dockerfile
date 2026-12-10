@@ -9,6 +9,8 @@ WORKDIR /app
 COPY package.json ./package.json
 COPY services ./services
 COPY web ./web
+# Host/container contract + scale checkers (scripts/check.js, scripts/scale-check.js).
+COPY scripts ./scripts
 
 RUN mkdir -p /data /reports \
     && addgroup -S app && adduser -S -G app app \

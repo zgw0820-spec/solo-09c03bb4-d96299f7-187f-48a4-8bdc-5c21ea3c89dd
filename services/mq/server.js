@@ -17,7 +17,7 @@ const path = require('path');
 const fs = require('fs');
 const core = require('../lib/core');
 
-const { DurableLog, sendJson, readJson, makeLogger, nowIso } = core;
+const { DurableLog, sendJson, readJson, makeLogger, nowIso, stableJson } = core;
 
 const log = makeLogger('mq');
 const PORT = Number(process.env.PORT || 9200);
@@ -52,7 +52,20 @@ class MessageQueue {
     }
     const existing = this.byVersion.get(msg.version);
     if (existing) {
-      return { duplicate: true, message: existing, stored: this.byVersion.size };
+      // Same version + identical payload is the idempotent retry path (the
+      // write path and boot resync republish the same immutable event).
+      if (stableJson(existing) === stableJson(msg)) {
+        return { duplicate: true, message: existing, stored: this.byVersion.size };
+      }
+      // Same global version carrying a DIFFERENT event (e.g. two buckets were
+      // given the same version by a request-key collision) must never be
+      // silently deduped: that would lose the second notification and hide
+      // the cross-bucket version collision from reconciliation.
+      const err = new Error(`version ${msg.version} already stored with different content`);
+      err.status = 409;
+      err.code = 'VERSION_CONTENT_CONFLICT';
+      err.details = { version: msg.version, existing_bucket: existing.bucket, incoming_bucket: msg.bucket };
+      throw err;
     }
     const record = { t: 'message', received_at: nowIso(), message: msg };
     await this.journal.append(record);
@@ -123,7 +136,7 @@ const server = http.createServer(async (req, res) => {
     if ((p === '/messages' || p === '/replay') && req.method === 'GET') {
       const bucket = url.searchParams.get('bucket') || undefined;
       const after = Number(url.searchParams.get('after') || 0);
-      const limit = Math.min(Number(url.searchParams.get('limit') || 500), 10000);
+      const limit = Math.min(Number(url.searchParams.get('limit') || 500), 100000);
       return sendJson(res, 200, mq.list({ bucket, after, limit }));
     }
 

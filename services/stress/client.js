@@ -39,7 +39,20 @@ const RUN_MODE = process.env.RUN_MODE || 'forever'; // once | forever
 const REPORT_FILE = process.env.REPORT_FILE || '/reports/stress-report.json';
 const STEADY_RECON_INTERVAL_MS = Number(process.env.STEADY_RECON_INTERVAL_MS || 10000);
 
-const CANONICAL_BLOCK_BYTES = { 'blk-alpha': 1024, 'blk-beta': 2048, 'blk-gamma': 4096, 'blk-delta': 512 };
+// Content-addressed digests must imply ONE block length for the whole bucket
+// lifetime: the servers now reject an in-use digest reported with different
+// bytes (409 BLOCK_BYTES_CONFLICT, no version/notification). Every digest the
+// load generator reuses therefore has a fixed canonical size; a recycled
+// (ref-zero) digest may legitimately be rewritten with a new size, which the
+// contract guard scenario exercises explicitly.
+const CANONICAL_BLOCK_BYTES = {
+  'blk-alpha': 1024,
+  'blk-beta': 2048,
+  'blk-gamma': 4096,
+  'blk-delta': 512,
+  'blk-extra-1': 768,
+  'blk-extra-2': 1536,
+};
 const HOT_PATHS = ['/hot/shared-a.dat', '/hot/shared-b.dat', '/hot/race.txt', '/hot/index.bin'];
 const DIGEST_POOL = ['blk-alpha', 'blk-beta', 'blk-gamma', 'blk-delta', 'blk-extra-1', 'blk-extra-2'];
 

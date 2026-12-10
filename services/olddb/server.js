@@ -20,8 +20,8 @@ const path = require('path');
 const core = require('../lib/core');
 
 const {
-  DurableLog, createBucketState, applyEvent, bucketStats, normalizeWrite,
-  httpError, sendJson, readJson, httpJson, makeLogger, sleep, nowIso,
+  DurableLog, createBucketState, applyEvent, checkBlockBytes, bucketStats,
+  normalizeWrite, httpError, sendJson, readJson, httpJson, makeLogger, sleep, nowIso,
 } = core;
 
 const log = makeLogger('old-db');
@@ -210,13 +210,25 @@ class OldDb {
     return next;
   }
 
-  /** High-frequency progress updates: update memory now, coalesce disk fsync. */
+  /**
+   * High-frequency progress updates: update memory now, coalesce disk fsync.
+   * Stale backfill loops (whose run was superseded by rollback/cutover, or
+   * whose routing has already left `migrating`) are ignored so an expired
+   * backfill can never overwrite a `cutting` / `serving-new` / rolled-back
+   * routing record. Returns {applied:false,reason} when rejected.
+   */
   updateRoutingProgress(bucket, migrationPatch) {
+    const patch = migrationPatch || {};
     const current = this.getRouting(bucket);
-    const migration = { ...(current.migration || {}), ...migrationPatch, updated_at: nowIso() };
+    const expectedRun = patch.run_id || null;
+    const currentRun = current.migration?.run_id || null;
+    if (current.state !== 'migrating' || (expectedRun && currentRun && expectedRun !== currentRun)) {
+      return { applied: false, reason: 'stale_routing', state: current.state, run_id: currentRun };
+    }
+    const migration = { ...(current.migration || {}), ...patch, updated_at: nowIso() };
     const next = { ...current, migration, updated_at: nowIso() };
     this.routing.set(bucket, next);
-    if (this._routingFlush.has(bucket)) return;
+    if (this._routingFlush.has(bucket)) return { applied: true, coalesced: true };
     const timer = setTimeout(async () => {
       this._routingFlush.delete(bucket);
       try {
@@ -227,6 +239,7 @@ class OldDb {
     }, 400);
     if (typeof timer.unref === 'function') timer.unref();
     this._routingFlush.set(bucket, timer);
+    return { applied: true, coalesced: false };
   }
 
   async flushRouting(bucket) {
@@ -240,8 +253,41 @@ class OldDb {
 
   // -- writes ---------------------------------------------------------------
 
+  /**
+   * Persist a business rejection (delete-missing / block-byte conflict) under
+   * the request id so retries return the same 409 without allocating a version
+   * or publishing a notification.
+   */
+  async rememberRejection(bucket, state, requestId, outcome) {
+    state.idem[requestId] = outcome;
+    await this.journal.append({ t: 'write', bucket, request_id: requestId, outcome });
+  }
+
   async applyWrite(bucket, norm) {
     return this.withLock(bucket, async () => {
+      // Routing fence: the original DB only serves buckets whose routing is
+      // `serving-old` or `migrating`. Once cutover CAS moves the bucket to
+      // `cutting`/`serving-new` (rollback returns to `serving-old`, which is
+      // still served here), any write that reaches old-db — including a late
+      // in-flight write dispatched before the flip or a direct call after
+      // purge — is rejected WITHOUT touching bucket state, allocating a
+      // version or writing idempotency. The gateway retries the same request
+      // id against the new shard DB, so the confirmed write is neither left
+      // as an old-DB residue nor lost.
+      const routing = this.getRouting(bucket);
+      if (routing.state !== 'serving-old' && routing.state !== 'migrating') {
+        return {
+          httpStatus: 409,
+          body: {
+            ok: false,
+            code: 'BUCKET_MOVED',
+            message: `bucket ${bucket} is no longer served by old-db (routing state=${routing.state})`,
+            request_id: norm.requestId,
+            routing: { state: routing.state, location: routing.location },
+          },
+        };
+      }
+
       this.inflight.set(bucket, (this.inflight.get(bucket) || 0) + 1);
       try {
         const state = this.bucket(bucket, true);
@@ -257,9 +303,26 @@ class OldDb {
             status: 'rejected', code: 'OBJECT_NOT_FOUND',
             message: `object not found: ${norm.path}`, at: nowIso(),
           };
-          state.idem[norm.requestId] = outcome;
-          await this.journal.append({ t: 'write', bucket, request_id: norm.requestId, outcome });
+          await this.rememberRejection(bucket, state, norm.requestId, outcome);
           return { httpStatus: 409, body: { ok: false, ...outcome, request_id: norm.requestId } };
+        }
+
+        if (norm.op === 'put') {
+          // In-use digest with a conflicting byte length: 409 before any seq
+          // allocation / state change / MQ publish; the rejection is idempotent.
+          try {
+            checkBlockBytes(state, norm.digest, norm.bytes);
+          } catch (err) {
+            const outcome = {
+              status: 'rejected',
+              code: err.code || 'BLOCK_BYTES_CONFLICT',
+              message: err.message,
+              ...(err.details ? { details: err.details } : {}),
+              at: nowIso(),
+            };
+            await this.rememberRejection(bucket, state, norm.requestId, outcome);
+            return { httpStatus: 409, body: { ok: false, ...outcome, request_id: norm.requestId } };
+          }
         }
 
         const version = this.seq + 1;
@@ -400,8 +463,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, routing: next });
       }
       if (body.action === 'progress') {
-        db.updateRoutingProgress(bucket, body.migration || {});
-        return sendJson(res, 200, { ok: true, routing: db.getRouting(bucket) });
+        const guard = db.updateRoutingProgress(bucket, body.migration || {});
+        return sendJson(res, 200, { ok: true, ...guard, routing: db.getRouting(bucket) });
       }
       if (body.action === 'flush') {
         await db.flushRouting(bucket);
@@ -446,11 +509,19 @@ const server = http.createServer(async (req, res) => {
       const bucket = decodeURIComponent(m[1]);
       const state = db.bucket(bucket);
       const after = Number(url.searchParams.get('after') || 0);
-      const limit = Math.min(Number(url.searchParams.get('limit') || 5000), 20000);
+      const limit = Math.min(Number(url.searchParams.get('limit') || 5000), 100000);
       if (!state) return sendJson(res, 200, { bucket, events: [], next_version: after, total: 0 });
       const events = state.events.filter((e) => e.version > after).slice(0, limit);
       const nextVersion = events.length ? events[events.length - 1].version : after;
       return sendJson(res, 200, { bucket, events, next_version: nextVersion, total: state.events.length });
+    }
+
+    m = p.match(/^\/internal\/buckets\/([^/]+)\/idem$/);
+    if (m && req.method === 'GET') {
+      const bucket = decodeURIComponent(m[1]);
+      const state = db.bucket(bucket);
+      if (!state) return sendJson(res, 200, { bucket, idem: {} });
+      return sendJson(res, 200, { bucket, idem: state.idem });
     }
 
     m = p.match(/^\/internal\/buckets\/([^/]+)\/inflight$/);
@@ -490,7 +561,12 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     const status = err.status || 500;
     if (status >= 500) log.error('handler error', { path: p, err: err.stack || err.message });
-    return sendJson(res, status, { ok: false, code: err.code || 'INTERNAL', message: err.message });
+    return sendJson(res, status, {
+      ok: false,
+      code: err.code || 'INTERNAL',
+      message: err.message,
+      ...(err.current ? { current: err.current } : {}),
+    });
   }
 });
 

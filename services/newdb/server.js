@@ -22,9 +22,9 @@ const fs = require('fs');
 const core = require('../lib/core');
 
 const {
-  DurableLog, createBucketState, applyEvent, bucketStats, shardForBucket,
-  normalizeWrite, httpError, sendJson, readJson, httpJson, makeLogger, sleep,
-  nowIso, stateFingerprint,
+  DurableLog, createBucketState, applyEvent, checkBlockBytes, bucketStats,
+  shardForBucket, normalizeWrite, httpError, sendJson, readJson, httpJson,
+  makeLogger, sleep, nowIso, stateFingerprint,
 } = core;
 
 const log = makeLogger('new-db');
@@ -53,11 +53,11 @@ class BucketStore {
   replay() {
     for (const rec of this.journal.records()) {
       if (rec.t === 'migrate-event' && rec.ev) {
-        if (!this.state.events.some((e) => e.version === rec.ev.version)) applyEvent(this.state, rec.ev);
+        if (!this.state.versionIndex?.has(rec.ev.version)) applyEvent(this.state, rec.ev);
         if (rec.request_id && rec.outcome) this.state.idem[rec.request_id] = rec.outcome;
       } else if (rec.t === 'write') {
         const out = rec.outcome;
-        if (out.status === 'applied' && out.ev && !this.state.events.some((e) => e.version === out.ev.version)) {
+        if (out.status === 'applied' && out.ev && !this.state.versionIndex?.has(out.ev.version)) {
           applyEvent(this.state, out.ev);
         }
         this.state.idem[rec.request_id] = out;
@@ -133,18 +133,21 @@ class NewShardDb {
     return store.lock(async () => {
       let ingested = 0;
       let skipped = 0;
+      const journalRecords = [];
       const sorted = [...(events || [])].sort((a, b) => a.version - b.version);
       for (const ev of sorted) {
         if (!Number.isInteger(ev.version) || ev.bucket !== bucket) {
           throw httpError(400, 'BAD_EVENT', `invalid event for ${bucket}`);
         }
-        if (store.state.events.some((e) => e.version === ev.version)) {
+        if (store.state.versionIndex?.has(ev.version)) {
           skipped += 1;
           continue;
         }
         applyEvent(store.state, ev);
-        await store.append({ t: 'migrate-event', ev, request_id: ev.request_id,
-          outcome: { status: 'applied', version: ev.version, ev, migrated: true, at: nowIso() } });
+        journalRecords.push({
+          t: 'migrate-event', ev, request_id: ev.request_id,
+          outcome: { status: 'applied', version: ev.version, ev, migrated: true, at: nowIso() },
+        });
         ingested += 1;
       }
       let idemCopied = 0;
@@ -152,9 +155,12 @@ class NewShardDb {
         if (!rec || !rec.request_id || !rec.outcome) continue;
         if (store.state.idem[rec.request_id]) continue;
         store.state.idem[rec.request_id] = rec.outcome;
-        await store.append({ t: 'idem', request_id: rec.request_id, outcome: rec.outcome });
+        journalRecords.push({ t: 'idem', request_id: rec.request_id, outcome: rec.outcome });
         idemCopied += 1;
       }
+      // One framed append + fsync for the whole batch (25k-event backfills
+      // must not cost one fsync per record).
+      if (journalRecords.length) await store.journal.appendBatch(journalRecords);
       const stats = bucketStats(store.state);
       return {
         ok: true, bucket, shard: store.shard, ingested, skipped, idemCopied,
@@ -183,8 +189,31 @@ class NewShardDb {
         return { httpStatus: 409, body: { ok: false, ...outcome, request_id: norm.requestId } };
       }
 
+      if (norm.op === 'put') {
+        // Same-bucket in-use digest with a different byte length is a 409;
+        // reject before allocating a global version or publishing to MQ.
+        try {
+          checkBlockBytes(state, norm.digest, norm.bytes);
+        } catch (err) {
+          const outcome = {
+            status: 'rejected',
+            code: err.code || 'BLOCK_BYTES_CONFLICT',
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+            at: nowIso(),
+          };
+          state.idem[norm.requestId] = outcome;
+          await store.append({ t: 'write', request_id: norm.requestId, outcome });
+          return { httpStatus: 409, body: { ok: false, ...outcome, request_id: norm.requestId } };
+        }
+      }
+
       // Allocate the globally unique version from the old-DB authority.
-      const allocKey = `newdb:${norm.requestId}`;
+      // The idempotency key is scoped BY BUCKET: request numbers are isolated
+      // per bucket, so the same request_id used by different buckets must
+      // allocate distinct, globally increasing versions (a shared key used to
+      // return one version to every bucket and made MQ drop the later notice).
+      const allocKey = `newdb:${bucket}:${norm.requestId}`;
       const allocRes = await httpJson(`${OLDDB_URL}/internal/seq/alloc`, {
         method: 'POST', body: { key: allocKey }, timeoutMs: 10000,
       });
@@ -289,7 +318,10 @@ const server = http.createServer(async (req, res) => {
     let m = p.match(/^\/internal\/shards\/([^/]+)\/ingest$/);
     if (m && req.method === 'POST') {
       const bucket = decodeURIComponent(m[1]);
-      const body = await readJson(req);
+      // A final cutover ingest carries the whole bucket history PLUS all
+      // idempotency outcomes (each embedding its event): a 25k bucket is tens
+      // of MB, so the default 4 MiB JSON cap must not apply here.
+      const body = await readJson(req, 512 * 1024 * 1024);
       const r = await db.ingest(bucket, body.events || [], body.idem || []);
       return sendJson(res, 200, r);
     }
@@ -327,7 +359,7 @@ const server = http.createServer(async (req, res) => {
       const bucket = decodeURIComponent(m[1]);
       const store = db.store(bucket, false);
       const after = Number(url.searchParams.get('after') || 0);
-      const limit = Math.min(Number(url.searchParams.get('limit') || 5000), 20000);
+      const limit = Math.min(Number(url.searchParams.get('limit') || 5000), 100000);
       if (!store) return sendJson(res, 200, { bucket, events: [], next_version: after, total: 0 });
       const events = store.state.events.filter((e) => e.version > after).slice(0, limit);
       const nextVersion = events.length ? events[events.length - 1].version : after;
